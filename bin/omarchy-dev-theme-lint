@@ -1,0 +1,401 @@
+#!/bin/bash
+
+# omarchy:summary=Audit a theme, or every theme, for contrast and ramp-coherence problems
+# omarchy:args=[theme-name|theme-dir|colors.toml|--all] [--strict]
+# omarchy:examples=omarchy dev theme-lint tokyo-night | omarchy dev theme-lint --all --strict | omarchy dev theme-lint ~/.config/omarchy/themes/mine
+
+set -o pipefail
+
+# Palettes resolve through omarchy-theme-color so the lint sees the exact
+# alias/fallback cascade every other consumer sees.
+THEME_COLOR_BIN="$OMARCHY_PATH/bin/omarchy-theme-color"
+USER_THEMES_PATH="$HOME/.config/omarchy/themes"
+OMARCHY_THEMES_PATH="$OMARCHY_PATH/themes"
+
+STRICT=0
+REQUESTED=""
+
+usage() {
+  cat <<'USAGE'
+Usage: omarchy-dev-theme-lint [theme-name|theme-dir|colors.toml|--all] [--strict]
+
+Audit one theme, or every shipped theme, for contrast and ramp-coherence
+problems: WCAG 2.1 contrast ratios on the key text/surface pairs, background
+and foreground ramp monotonicity, declared-vs-derived mode sanity, and which
+canonical keys the theme defines directly versus picks up from the resolver's
+fallback cascade.
+
+  theme-name  lint a user theme or a shipped theme by name
+  theme-dir   lint the colors.toml inside that directory
+  colors.toml lint that file directly
+  --all       lint every shipped theme and print a summary table
+  --strict    promote WARN findings to FAIL (affects the exit code too)
+
+Exits 1 if any theme has a FAIL finding (WARN counts as FAIL under --strict).
+USAGE
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    --strict)
+      STRICT=1
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      if [[ -n $REQUESTED ]]; then
+        usage >&2
+        exit 1
+      fi
+      REQUESTED="$arg"
+      ;;
+  esac
+done
+
+if [[ -z $REQUESTED ]]; then
+  usage >&2
+  exit 1
+fi
+
+resolve_colors_file() {
+  local ref="$1"
+
+  if [[ -f $ref ]]; then
+    printf '%s' "$ref"
+  elif [[ -d $ref && -f $ref/colors.toml ]]; then
+    printf '%s/colors.toml' "$ref"
+  elif [[ -f $USER_THEMES_PATH/$ref/colors.toml ]]; then
+    printf '%s/colors.toml' "$USER_THEMES_PATH/$ref"
+  elif [[ -f $OMARCHY_THEMES_PATH/$ref/colors.toml ]]; then
+    printf '%s/colors.toml' "$OMARCHY_THEMES_PATH/$ref"
+  else
+    return 1
+  fi
+}
+
+# Canonical semantic keys as documented in docs/theming.md, in the order the
+# file itself groups them: accent/selection/muted, backgrounds, foregrounds,
+# named hues and their bright variants. Legacy short names (bg, fg, ...) and
+# the color0..15 ANSI names are resolver-internal compatibility aliases, not
+# checked here.
+CANONICAL_KEYS=(
+  mode
+  accent selection muted
+  background dark_background darker_background lighter_background
+  foreground dark_foreground light_foreground bright_foreground
+  red yellow orange green cyan blue magenta brown
+  bright_red bright_yellow bright_green bright_cyan bright_blue bright_magenta
+)
+
+is_hex() {
+  [[ $1 =~ ^#[0-9A-Fa-f]{6}$ ]]
+}
+
+# Relative luminance per WCAG 2.1 (gamma-linearized sRGB channels).
+luminance_of() {
+  awk -v hex="${1#\#}" '
+    function hexval(c) { return index("0123456789abcdef", tolower(c)) - 1 }
+    function pair(h, i) { return hexval(substr(h, i, 1)) * 16 + hexval(substr(h, i + 1, 1)) }
+    function lin(c,   cs) { cs = c / 255; return (cs <= 0.03928) ? cs / 12.92 : ((cs + 0.055) / 1.055) ^ 2.4 }
+    BEGIN {
+      r = pair(hex, 1); g = pair(hex, 3); b = pair(hex, 5)
+      printf "%.8f\n", 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    }
+  '
+}
+
+# WCAG 2.1 contrast ratio between two hex colors: (L1 + 0.05) / (L2 + 0.05)
+# with L1 the lighter of the two.
+contrast_ratio() {
+  awk -v hex1="${1#\#}" -v hex2="${2#\#}" '
+    function hexval(c) { return index("0123456789abcdef", tolower(c)) - 1 }
+    function pair(h, i) { return hexval(substr(h, i, 1)) * 16 + hexval(substr(h, i + 1, 1)) }
+    function lin(c,   cs) { cs = c / 255; return (cs <= 0.03928) ? cs / 12.92 : ((cs + 0.055) / 1.055) ^ 2.4 }
+    function luminance(h,   r, g, b) {
+      r = pair(h, 1); g = pair(h, 3); b = pair(h, 5)
+      return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    }
+    BEGIN {
+      l1 = luminance(hex1); l2 = luminance(hex2)
+      hi = (l1 > l2) ? l1 : l2
+      lo = (l1 > l2) ? l2 : l1
+      printf "%.6f\n", (hi + 0.05) / (lo + 0.05)
+    }
+  '
+}
+
+lt() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a < b) }'; }
+gt() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a > b) }'; }
+
+THEME_FAIL=0
+THEME_WARN=0
+GLOBAL_FAIL=0
+GLOBAL_WARN=0
+SUMMARY_NAMES=()
+SUMMARY_FAILS=()
+SUMMARY_WARNS=()
+
+record() {
+  local status="$1"
+  case "$status" in
+    FAIL) THEME_FAIL=$((THEME_FAIL + 1)) ;;
+    WARN)
+      if (( STRICT )); then
+        THEME_FAIL=$((THEME_FAIL + 1))
+      else
+        THEME_WARN=$((THEME_WARN + 1))
+      fi
+      ;;
+  esac
+}
+
+# check_pair label key_a key_b fail_threshold warn_threshold
+# Either threshold may be empty to skip that tier. Ratio direction is always
+# "higher is better" (both colors resolved through the same ALL map).
+check_pair() {
+  local label="$1" key_a="$2" key_b="$3" fail_th="$4" warn_th="$5"
+  local hex_a="${ALL[$key_a]:-}" hex_b="${ALL[$key_b]:-}"
+  local ratio status note
+
+  if ! is_hex "$hex_a" || ! is_hex "$hex_b"; then
+    printf 'INFO  %-38s %s / %s not resolvable as a plain hex color, skipped\n' "$label" "$key_a" "$key_b"
+    return
+  fi
+
+  ratio=$(contrast_ratio "$hex_a" "$hex_b")
+  status="PASS"
+  note=""
+
+  if [[ -n $fail_th ]] && lt "$ratio" "$fail_th"; then
+    status="FAIL"
+    note="need >= $fail_th"
+  elif [[ -n $warn_th ]] && lt "$ratio" "$warn_th"; then
+    status="WARN"
+    note="need >= $warn_th"
+  fi
+
+  if [[ $status != "PASS" ]] && (( STRICT )); then
+    status="FAIL"
+  fi
+
+  record "$status"
+  if [[ -n $note ]]; then
+    printf '%-5s %-38s %s vs %s = %.1f:1 (%s)\n' "$status" "$label" "$hex_a" "$hex_b" "$ratio" "$note"
+  else
+    printf '%-5s %-38s %s vs %s = %.1f:1\n' "$status" "$label" "$hex_a" "$hex_b" "$ratio"
+  fi
+}
+
+ramp_violation() {
+  local label="$1" detail="$2"
+  local status="WARN"
+
+  (( STRICT )) && status="FAIL"
+  record "WARN"
+  printf '%-5s %-38s %s\n' "$status" "$label" "$detail"
+}
+
+ramp_keys_resolvable() {
+  local label="$1"
+  shift
+  local k
+
+  for k in "$@"; do
+    if ! is_hex "${ALL[$k]:-}"; then
+      printf 'INFO  %-38s %s not resolvable as a plain hex color, ramp check skipped\n' "$label" "$k"
+      return 1
+    fi
+  done
+}
+
+# The two darker stops sit below background in both modes. lighter_background
+# is the raised surface: above background in dark themes, while light themes
+# push it toward the text color, so only dark themes get that comparison.
+check_background_ramp() {
+  local label="background ramp order" mode="$1"
+  local l_darker l_dark l_bg l_lighter violations=0
+
+  ramp_keys_resolvable "$label" darker_background dark_background background lighter_background || return
+
+  l_darker=$(luminance_of "${ALL[darker_background]}")
+  l_dark=$(luminance_of "${ALL[dark_background]}")
+  l_bg=$(luminance_of "${ALL[background]}")
+  l_lighter=$(luminance_of "${ALL[lighter_background]}")
+
+  if gt "$l_darker" "$l_dark"; then
+    ramp_violation "$label" "darker_background (L=$(printf "%.3f" "$l_darker")) is lighter than dark_background (L=$(printf "%.3f" "$l_dark"))"
+    violations=$((violations + 1))
+  fi
+  if gt "$l_dark" "$l_bg"; then
+    ramp_violation "$label" "dark_background (L=$(printf "%.3f" "$l_dark")) is lighter than background (L=$(printf "%.3f" "$l_bg"))"
+    violations=$((violations + 1))
+  fi
+  if [[ $mode != "light" ]] && ! gt "$l_lighter" "$l_bg"; then
+    ramp_violation "$label" "lighter_background (L=$(printf "%.3f" "$l_lighter")) is not lighter than background (L=$(printf "%.3f" "$l_bg"))"
+    violations=$((violations + 1))
+  fi
+
+  if (( violations == 0 )); then
+    printf 'PASS  %-38s darker_background <= dark_background <= background\n' "$label"
+  fi
+}
+
+# Foreground stops order by contrast against background, which reads the same
+# in both modes: dark_foreground is the quiet step toward background,
+# bright_foreground the loudest, and foreground plus light_foreground sit
+# between them.
+check_foreground_ramp() {
+  local label="foreground ramp order"
+  local bg c_dark c_fg c_light c_bright violations=0
+
+  ramp_keys_resolvable "$label" background dark_foreground foreground light_foreground bright_foreground || return
+
+  bg="${ALL[background]}"
+  c_dark=$(contrast_ratio "${ALL[dark_foreground]}" "$bg")
+  c_fg=$(contrast_ratio "${ALL[foreground]}" "$bg")
+  c_light=$(contrast_ratio "${ALL[light_foreground]}" "$bg")
+  c_bright=$(contrast_ratio "${ALL[bright_foreground]}" "$bg")
+
+  if gt "$c_dark" "$c_fg"; then
+    ramp_violation "$label" "dark_foreground ($(printf '%.1f' "$c_dark"):1) contrasts more than foreground ($(printf '%.1f' "$c_fg"):1)"
+    violations=$((violations + 1))
+  fi
+  if gt "$c_fg" "$c_bright"; then
+    ramp_violation "$label" "foreground ($(printf '%.1f' "$c_fg"):1) contrasts more than bright_foreground ($(printf '%.1f' "$c_bright"):1)"
+    violations=$((violations + 1))
+  fi
+  if gt "$c_dark" "$c_light" || gt "$c_light" "$c_bright"; then
+    ramp_violation "$label" "light_foreground ($(printf '%.1f' "$c_light"):1) falls outside dark_foreground..bright_foreground"
+    violations=$((violations + 1))
+  fi
+
+  if (( violations == 0 )); then
+    printf 'PASS  %-38s dark_foreground <= foreground, light_foreground <= bright_foreground by contrast\n' "$label"
+  fi
+}
+
+check_mode_sanity() {
+  local declared="${ALL[mode]:-}" bg="${ALL[background]:-}" derived lum
+
+  if ! is_hex "$bg"; then
+    printf 'INFO  %-38s background not resolvable as a plain hex color, mode check skipped\n' "mode sanity"
+    return
+  fi
+
+  lum=$(luminance_of "$bg")
+  if gt "$lum" "0.36"; then derived="light"; else derived="dark"; fi
+
+  if [[ $declared != "$derived" ]]; then
+    record "WARN"
+    local status="WARN"
+    (( STRICT )) && status="FAIL"
+    printf '%-5s %-38s declared=%s derived=%s (background L=%.4f, threshold 0.36)\n' \
+      "$status" "mode sanity" "${declared:-<unset>}" "$derived" "$lum"
+  else
+    printf 'PASS  %-38s declared=%s matches derived=%s (background L=%.4f)\n' \
+      "mode sanity" "$declared" "$derived" "$lum"
+  fi
+}
+
+check_missing_keys() {
+  local key derived_count=0
+  for key in "${CANONICAL_KEYS[@]}"; do
+    if [[ -z ${RAW[$key]:-} ]]; then
+      derived_count=$((derived_count + 1))
+      printf 'INFO  %-38s %s not defined in colors.toml, resolver fallback = %s\n' \
+        "missing key" "$key" "${ALL[$key]:-<none>}"
+    fi
+  done
+  if (( derived_count == 0 )); then
+    printf 'PASS  %-38s all %d canonical keys defined directly\n' "missing key" "${#CANONICAL_KEYS[@]}"
+  else
+    printf 'INFO  %-38s %d/%d canonical keys came from resolver fallback\n' \
+      "missing key" "$derived_count" "${#CANONICAL_KEYS[@]}"
+  fi
+}
+
+lint_theme() {
+  local theme_name="$1" colors_file="$2"
+  local key value
+
+  THEME_FAIL=0
+  THEME_WARN=0
+  declare -gA ALL=()
+  declare -gA RAW=()
+
+  while IFS=$'\t' read -r key value; do
+    [[ -n $key ]] && ALL["$key"]="$value"
+  done < <("$THEME_COLOR_BIN" --file "$colors_file" --all 2>/dev/null)
+
+  while IFS=$'\t' read -r key value; do
+    [[ -n $key ]] && RAW["$key"]="$value"
+  done < <("$THEME_COLOR_BIN" --file "$colors_file" --raw 2>/dev/null)
+
+  local mode="${ALL[mode]:-dark}"
+
+  printf '== %s (%s) ==\n' "$theme_name" "$mode"
+
+  # 1. WCAG 2.1 contrast ratio checks
+  check_pair "foreground vs background"                foreground        background        4.5 7
+  check_pair "bright_foreground vs background"          bright_foreground background        4.5 ""
+  check_pair "muted vs background"                      muted             background        ""  3
+  check_pair "selection_foreground vs selection"        selection_foreground selection      3   ""
+  check_pair "accent vs background"                     accent            background        ""  3
+  check_pair "foreground vs lighter_background"         foreground        lighter_background ""  4.5
+
+  # 2. Ramp monotonicity
+  check_background_ramp "$mode"
+  check_foreground_ramp
+
+  # 3. Mode sanity
+  check_mode_sanity
+
+  # 4. Missing-key / fallback report
+  check_missing_keys
+
+  printf '== %s: %d FAIL, %d WARN%s ==\n\n' \
+    "$theme_name" "$THEME_FAIL" "$THEME_WARN" "$((( STRICT )) && printf ' (strict)')"
+
+  GLOBAL_FAIL=$((GLOBAL_FAIL + THEME_FAIL))
+  GLOBAL_WARN=$((GLOBAL_WARN + THEME_WARN))
+  SUMMARY_NAMES+=("$theme_name")
+  SUMMARY_FAILS+=("$THEME_FAIL")
+  SUMMARY_WARNS+=("$THEME_WARN")
+}
+
+print_summary() {
+  printf '== summary ==\n'
+  printf '%-20s %6s %6s\n' "theme" "fail" "warn"
+  local i
+  for i in "${!SUMMARY_NAMES[@]}"; do
+    printf '%-20s %6d %6d\n' "${SUMMARY_NAMES[$i]}" "${SUMMARY_FAILS[$i]}" "${SUMMARY_WARNS[$i]}"
+  done
+  printf '%-20s %6d %6d\n' "TOTAL" "$GLOBAL_FAIL" "$GLOBAL_WARN"
+}
+
+if [[ $REQUESTED == "--all" ]]; then
+  shopt -s nullglob
+  theme_files=("$OMARCHY_THEMES_PATH"/*/colors.toml)
+  shopt -u nullglob
+  if (( ${#theme_files[@]} == 0 )); then
+    printf 'omarchy-dev-theme-lint: no themes found under %s\n' "$OMARCHY_THEMES_PATH" >&2
+    exit 1
+  fi
+  for colors_file in "${theme_files[@]}"; do
+    theme_name=$(basename "$(dirname "$colors_file")")
+    lint_theme "$theme_name" "$colors_file"
+  done
+  print_summary
+else
+  if ! colors_file=$(resolve_colors_file "$REQUESTED"); then
+    printf 'omarchy-dev-theme-lint: no theme, theme directory, or colors.toml at %s\n' "$REQUESTED" >&2
+    exit 1
+  fi
+  theme_name=$(basename "$(cd -- "$(dirname -- "$colors_file")" && pwd)")
+  lint_theme "$theme_name" "$colors_file"
+  print_summary
+fi
+
+(( GLOBAL_FAIL == 0 ))
