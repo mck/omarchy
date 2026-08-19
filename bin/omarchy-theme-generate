@@ -1,0 +1,386 @@
+#!/bin/bash
+
+# omarchy:summary=Generate a complete theme palette from an accent color
+# omarchy:args=<name> --accent <hex> [--background <hex>] [--mode dark|light] [--contrast low|normal|high] [--stdout]
+# omarchy:examples=omarchy theme generate mine --accent "#7aa2f7" | omarchy theme generate paper --accent "#d08a3e" --mode light
+
+# Derives a full colors.toml (neutral ramps, selection, muted, the eight
+# named hues and their bright variants) from an accent and an optional
+# background, written to ~/.config/omarchy/themes/<name>/ so that
+# `omarchy theme set <name>` picks it up. The math runs in OKLCH inside awk
+# (Bjorn Ottosson's matrices); out-of-gamut results pull chroma back toward
+# grey instead of clamping channels, so hues stay put. Every readable stop
+# has its lightness solved against a WCAG contrast target by binary search,
+# so the output passes foreground >= 7:1, muted >= 3:1, and every hue >= 3:1
+# against background.
+
+USER_THEMES_PATH="$HOME/.config/omarchy/themes"
+
+usage() {
+  echo "Usage: omarchy-theme-generate <name> --accent <hex> [--background <hex>] [--mode dark|light] [--contrast low|normal|high] [--stdout]" >&2
+  exit 1
+}
+
+norm_hex() {
+  local h="${1#\#}"
+  if [[ ! $h =~ ^[0-9a-fA-F]{6}$ ]]; then
+    echo "omarchy-theme-generate: invalid hex color: $1" >&2
+    exit 1
+  fi
+  echo "$h" | tr 'A-F' 'a-f'
+}
+
+NAME=""
+ACCENT=""
+BACKGROUND=""
+MODE=""
+CONTRAST="normal"
+TO_STDOUT=0
+
+while (( $# > 0 )); do
+  case "$1" in
+  --accent)
+    ACCENT="$2"
+    shift 2
+    ;;
+  --background)
+    BACKGROUND="$2"
+    shift 2
+    ;;
+  --mode)
+    MODE="$2"
+    shift 2
+    ;;
+  --contrast)
+    CONTRAST="$2"
+    shift 2
+    ;;
+  --stdout)
+    TO_STDOUT=1
+    shift
+    ;;
+  -h | --help)
+    usage
+    ;;
+  -*)
+    echo "omarchy-theme-generate: unknown option: $1" >&2
+    usage
+    ;;
+  *)
+    if [[ -z $NAME ]]; then NAME="$1"; else usage; fi
+    shift
+    ;;
+  esac
+done
+
+AWK_LIB='
+function cbrt(x) { if (x >= 0) return x ^ (1.0 / 3.0); return -((-x) ^ (1.0 / 3.0)) }
+function minv(a, b) { return (a < b) ? a : b }
+function maxv(a, b) { return (a > b) ? a : b }
+function clampv(x, lo, hi) { if (x < lo) return lo; if (x > hi) return hi; return x }
+function h1(c) { return index("0123456789abcdef", c) - 1 }
+function hexchan(s, i) { return (h1(substr(s, i, 1)) * 16 + h1(substr(s, i + 1, 1))) / 255.0 }
+function s2l(c) { return (c <= 0.04045) ? c / 12.92 : ((c + 0.055) / 1.055) ^ 2.4 }
+function l2s(c) {
+  if (c <= 0) return 0
+  if (c >= 1) return 1
+  return (c <= 0.0031308) ? 12.92 * c : 1.055 * c ^ (1.0 / 2.4) - 0.055
+}
+# linear sRGB -> OKLab (sets oL, oa, ob)
+function rgb_lab(r, g, b,   l, m, s) {
+  l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+  m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+  s = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+  oL = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s
+  oa = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+  ob = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+}
+# OKLab -> linear sRGB (sets lr, lg, lb)
+function lab_rgb(L, A, B,   l_, m_, s_, l, m, s) {
+  l_ = L + 0.3963377774 * A + 0.2158037573 * B
+  m_ = L - 0.1055613458 * A - 0.0638541728 * B
+  s_ = L - 0.0894841775 * A - 1.2914855480 * B
+  l = l_ * l_ * l_
+  m = m_ * m_ * m_
+  s = s_ * s_ * s_
+  lr = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+  lg = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+  lb = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+}
+# hex (no #) -> OKLCh (sets HL, HC, HH)
+function hex_lch(hex,   r, g, b) {
+  if (substr(hex, 1, 1) == "#") hex = substr(hex, 2)
+  r = s2l(hexchan(hex, 1))
+  g = s2l(hexchan(hex, 3))
+  b = s2l(hexchan(hex, 5))
+  rgb_lab(r, g, b)
+  HL = oL
+  HC = sqrt(oa * oa + ob * ob)
+  HH = atan2(ob, oa) * 180.0 / PI
+  if (HH < 0) HH += 360
+}
+function in_gamut(L, C, H,   e) {
+  e = 0.000001
+  lab_rgb(L, C * cos(H * PI / 180.0), C * sin(H * PI / 180.0))
+  return (lr >= -e && lr <= 1 + e && lg >= -e && lg <= 1 + e && lb >= -e && lb <= 1 + e)
+}
+# reduce chroma toward the achromatic axis until inside sRGB gamut
+function fit_chroma(L, C, H,   lo, hi, mid, i) {
+  if (in_gamut(L, C, H)) return C
+  lo = 0
+  hi = C
+  for (i = 0; i < 30; i++) {
+    mid = (lo + hi) / 2
+    if (in_gamut(L, mid, H)) lo = mid
+    else hi = mid
+  }
+  return lo
+}
+function lch_hex(L, C, H,   c2) {
+  L = clampv(L, 0, 1)
+  c2 = fit_chroma(L, C, H)
+  lab_rgb(L, c2 * cos(H * PI / 180.0), c2 * sin(H * PI / 180.0))
+  lr = clampv(lr, 0, 1)
+  lg = clampv(lg, 0, 1)
+  lb = clampv(lb, 0, 1)
+  return sprintf("#%02x%02x%02x", int(l2s(lr) * 255 + 0.5), int(l2s(lg) * 255 + 0.5), int(l2s(lb) * 255 + 0.5))
+}
+# WCAG relative luminance of a hex color
+function hexlum(hex,   r, g, b) {
+  if (substr(hex, 1, 1) == "#") hex = substr(hex, 2)
+  r = s2l(hexchan(hex, 1))
+  g = s2l(hexchan(hex, 3))
+  b = s2l(hexchan(hex, 5))
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+function wratio(y1, y2,   hi, lo) {
+  hi = maxv(y1, y2)
+  lo = minv(y1, y2)
+  return (hi + 0.05) / (lo + 0.05)
+}
+# Solve for the lightness where a color of chroma C and hue H first reaches
+# a WCAG contrast target against the background. dir > 0 searches lighter
+# than the background (dark mode), dir < 0 searches darker (light mode).
+# Contrast is evaluated on the quantized hex, so the result agrees with
+# what an external checker computes on the emitted file.
+function solve_L(C, H, bgy, bgLv, target, dir,   a, b, i, mid, y) {
+  if (dir > 0) {
+    a = bgLv
+    b = 1.0
+    y = hexlum(lch_hex(b, C, H))
+    if (wratio(y, bgy) < target) { UNREACHABLE = 1; return b }
+  } else {
+    a = 0.0
+    b = bgLv
+    y = hexlum(lch_hex(a, C, H))
+    if (wratio(y, bgy) < target) { UNREACHABLE = 1; return a }
+  }
+  for (i = 0; i < 40; i++) {
+    mid = (a + b) / 2
+    y = hexlum(lch_hex(mid, C, H))
+    if (wratio(y, bgy) >= target) {
+      if (dir > 0) b = mid
+      else a = mid
+    } else {
+      if (dir > 0) a = mid
+      else b = mid
+    }
+  }
+  return (dir > 0) ? b : a
+}
+function angdiff(a, b,   d) {
+  d = a - b
+  while (d > 180) d -= 360
+  while (d <= -180) d += 360
+  return d
+}
+'
+
+[[ -z $NAME || -z $ACCENT ]] && usage
+
+case "$CONTRAST" in low | normal | high) ;; *)
+  echo "omarchy-theme-generate: --contrast must be low, normal, or high" >&2
+  exit 1
+  ;;
+esac
+case "$MODE" in "" | dark | light) ;; *)
+  echo "omarchy-theme-generate: --mode must be dark or light" >&2
+  exit 1
+  ;;
+esac
+
+ACCENT=$(norm_hex "$ACCENT") || exit 1
+if [[ -n $BACKGROUND ]]; then
+  BACKGROUND=$(norm_hex "$BACKGROUND") || exit 1
+fi
+
+generate() {
+  awk -v acc="$ACCENT" -v bghex="$BACKGROUND" -v mode="$MODE" -v contrast="$CONTRAST" "$AWK_LIB"'
+function famout(key, hex) { printf "%s = \"%s\"\n", key, hex }
+BEGIN {
+  PI = atan2(0, -1)
+
+  hex_lch(acc)
+  accL = HL; accC = HC; accH = HH
+
+  # Mode: explicit flag wins, else infer from a supplied background, else dark.
+  if (mode == "") {
+    if (bghex != "") { hex_lch(bghex); mode = (HL > 0.5) ? "light" : "dark" }
+    else mode = "dark"
+  }
+  dark = (mode == "dark")
+  dir = dark ? 1 : -1
+
+  # Contrast targets: fgT for foreground, huT floor for hues, muT for muted.
+  if (contrast == "low")       { fgT = 7.05; huT = 3.05; muT = 3.05 }
+  else if (contrast == "high") { fgT = 10.0; huT = 4.10; muT = 4.10 }
+  else                         { fgT = 8.00; huT = 3.30; muT = 3.30 }
+  dfT = muT + 0.7
+
+  # Background: user supplied hex verbatim, or a mode-appropriate lightness
+  # carrying a whisper of the accent hue so neutrals feel tinted, not grey.
+  if (bghex != "") {
+    bgout = "#" bghex
+    hex_lch(bghex)
+    bgL = HL
+    nH = (HC > 0.005) ? HH : accH
+    nC = (HC > 0.004) ? minv(HC, 0.02) : 0.012
+  } else {
+    bgL = dark ? 0.22 : 0.96
+    nH = accH
+    nC = 0.012
+    bgout = lch_hex(bgL, nC, nH)
+  }
+  bgy = hexlum(bgout)
+
+  if (wratio(hexlum("#" acc), bgy) < 3.0)
+    printf "omarchy-theme-generate: note: accent has low contrast (%.1f:1) against the background\n", wratio(hexlum("#" acc), bgy) > "/dev/stderr"
+
+  # Neutral ramp around the background: eased steps, small near the
+  # background, with the big jump reserved for the foreground gap.
+  if (dark) {
+    dark_bg    = lch_hex(bgL - 0.035, nC * 0.85, nH)
+    darker_bg  = lch_hex(bgL - 0.060, nC * 0.70, nH)
+    lighter_bg = lch_hex(bgL + 0.045, nC * 1.15, nH)
+  } else {
+    dark_bg    = lch_hex(bgL - 0.050, nC * 1.10, nH)
+    darker_bg  = lch_hex(bgL - 0.080, nC * 1.20, nH)
+    lighter_bg = lch_hex(bgL - 0.025, nC * 1.05, nH)
+  }
+
+  # Foreground stops: solve the main foreground lightness for the contrast
+  # target, then place the neighbors as small offsets from it.
+  UNREACHABLE = 0
+  fgC = dark ? 0.025 : 0.020
+  fgL = solve_L(fgC, nH, bgy, bgL, fgT, dir)
+  if (UNREACHABLE)
+    print "omarchy-theme-generate: warning: background lightness cannot reach the foreground contrast target in this mode" > "/dev/stderr"
+  fg        = lch_hex(fgL, fgC, nH)
+  light_fg  = lch_hex(fgL + 0.040, fgC, nH)
+  bright_fg = lch_hex(fgL + (dark ? 0.070 : -0.030), fgC * 1.15, nH)
+  dfgC = dark ? 0.045 : 0.030
+  dfgL = solve_L(dfgC, nH, bgy, bgL, dfT, dir)
+  dark_fg = lch_hex(dfgL, dfgC, nH)
+
+  # Muted: accent-hued, solved to clear the muted contrast floor.
+  muC = dark ? 0.050 : 0.040
+  muL = solve_L(muC, accH, bgy, bgL, muT, dir)
+  muted = lch_hex(muL, muC, accH)
+
+  # Selection: a background-side stop pulled toward the accent. Backs off
+  # toward the background if bright foreground legibility would drop.
+  selC = minv(0.045, maxv(0.020, accC * 0.5))
+  selL = bgL + dir * 0.060
+  sel = lch_hex(selL, selC, accH)
+  bfy = hexlum(bright_fg)
+  for (i = 0; i < 12 && wratio(bfy, hexlum(sel)) < 4.5; i++) {
+    selL -= dir * 0.008
+    sel = lch_hex(selL, selC, accH)
+  }
+
+  # ANSI hues: canonical OKLCH angles, per-mode lightness/chroma targets
+  # tuned for near-uniform perceived lightness. Yellow and cyan sit apart
+  # because their sRGB gamut sections differ from the rest.
+  n = split("red orange yellow green cyan blue magenta brown", fname, " ")
+  split("25 55 95 140 200 260 320 55", fhue, " ")
+  split("0.70 0.74 0.80 0.76 0.76 0.71 0.72 0.53", fdL, " ")
+  split("0.16 0.13 0.13 0.14 0.11 0.14 0.14 0.055", fdC, " ")
+  split("0.55 0.58 0.63 0.55 0.57 0.52 0.55 0.45", flL, " ")
+  split("0.16 0.13 0.13 0.13 0.10 0.15 0.15 0.07", flC, " ")
+
+  # Harmonize: rotate the whole wheel a few degrees toward the accent, and
+  # if the accent belongs to a canonical family, snap that family onto the
+  # accent hue so (like tokyo-night) blue and accent agree.
+  best = 1
+  bestd = angdiff(accH, fhue[1])
+  for (i = 2; i <= 7; i++) {
+    d = angdiff(accH, fhue[i])
+    if ((d < 0 ? -d : d) < (bestd < 0 ? -bestd : bestd)) { best = i; bestd = d }
+  }
+  rot = clampv(bestd, -6, 6)
+  for (i = 1; i <= n; i++) {
+    fhue[i] += rot
+    while (fhue[i] < 0) fhue[i] += 360
+    while (fhue[i] >= 360) fhue[i] -= 360
+  }
+  snapped = 0
+  if ((bestd < 0 ? -bestd : bestd) <= 26) {
+    snapped = best
+    fhue[best] = accH
+  }
+
+  for (i = 1; i <= n; i++) {
+    tL = dark ? fdL[i] : flL[i]
+    tC = dark ? fdC[i] : flC[i]
+    if (i == snapped) tC = clampv(accC, 0.06, 0.17)
+    UNREACHABLE = 0
+    sL = solve_L(tC, fhue[i], bgy, bgL, huT, dir)
+    fL[i] = dark ? maxv(tL, sL) : minv(tL, sL)
+    fC[i] = tC
+    fx[i] = lch_hex(fL[i], fC[i], fhue[i])
+    if (i == snapped && wratio(hexlum("#" acc), bgy) >= huT) {
+      fx[i] = "#" acc
+      fL[i] = accL
+      fC[i] = accC
+    }
+  }
+
+  print "mode = \"" mode "\""
+  print ""
+  famout("accent", "#" acc)
+  famout("selection", sel)
+  famout("muted", muted)
+  print ""
+  famout("background", bgout)
+  famout("dark_background", dark_bg)
+  famout("darker_background", darker_bg)
+  famout("lighter_background", lighter_bg)
+  print ""
+  famout("foreground", fg)
+  famout("dark_foreground", dark_fg)
+  famout("light_foreground", light_fg)
+  famout("bright_foreground", bright_fg)
+  print ""
+  for (i = 1; i <= n; i++) famout(fname[i], fx[i])
+  print ""
+  # bright variants: same hue, lifted lightness, modestly raised chroma,
+  # gamut-clamped. brown and orange have no bright variant by convention.
+  for (i = 1; i <= n; i++) {
+    if (fname[i] == "orange" || fname[i] == "brown") continue
+    famout("bright_" fname[i], lch_hex(fL[i] + 0.08, fC[i] * 1.12, fhue[i]))
+  }
+}' </dev/null
+}
+
+if (( TO_STDOUT )); then
+  generate
+else
+  THEME_DIR="$USER_THEMES_PATH/$NAME"
+  if [[ -e $THEME_DIR ]]; then
+    echo "omarchy-theme-generate: $THEME_DIR already exists, pick another name or remove it first" >&2
+    exit 1
+  fi
+  mkdir -p "$THEME_DIR"
+  generate >"$THEME_DIR/colors.toml"
+  echo "Generated $THEME_DIR/colors.toml, apply it with: omarchy theme set $NAME"
+fi
