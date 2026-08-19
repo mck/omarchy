@@ -295,6 +295,12 @@ cat >"$USER_THEMED/mix-test.txt.tpl" <<'EOF'
 mix={{ mix background foreground 50% }}
 strip={{ mix_strip background foreground 50% }}
 rgb={{ mix_rgb background foreground 50% }}
+oklch={{ mix_oklch background foreground 50% }}
+oklch-strip={{ mix_oklch_strip background foreground 50% }}
+oklch-rgb={{ mix_oklch_rgb background foreground 50% }}
+oklch-start={{ mix_oklch background foreground 0% }}
+oklch-end={{ mix_oklch background foreground 100% }}
+oklch-fraction={{ mix_oklch background foreground 0.5 }}
 EOF
 
 cat >"$USER_THEMED/gradient-test.txt.tpl" <<'EOF'
@@ -341,6 +347,14 @@ grep -qx 'mix=#808080' "$NEXT_THEME/mix-test.txt" || fail "theme template mix he
 grep -qx 'strip=808080' "$NEXT_THEME/mix-test.txt" || fail "theme template mix_strip helper works"
 grep -qx 'rgb=128,128,128' "$NEXT_THEME/mix-test.txt" || fail "theme template mix_rgb helper works"
 pass "theme template color mix helpers work"
+
+grep -qx 'oklch=#636363' "$NEXT_THEME/mix-test.txt" || fail "theme template mix_oklch helper lands on the perceptual midpoint"
+grep -qx 'oklch-strip=636363' "$NEXT_THEME/mix-test.txt" || fail "theme template mix_oklch_strip helper works"
+grep -qx 'oklch-rgb=99,99,99' "$NEXT_THEME/mix-test.txt" || fail "theme template mix_oklch_rgb helper works"
+grep -qx 'oklch-start=#000000' "$NEXT_THEME/mix-test.txt" || fail "theme template mix_oklch returns the start color at 0%"
+grep -qx 'oklch-end=#ffffff' "$NEXT_THEME/mix-test.txt" || fail "theme template mix_oklch returns the end color at 100%"
+grep -qx 'oklch-fraction=#636363' "$NEXT_THEME/mix-test.txt" || fail "theme template mix_oklch accepts a fraction amount"
+pass "theme template perceptual mix helpers work"
 
 grep -qx 'color=#ff0000' "$NEXT_THEME/alias-test.txt" || fail "theme template semantic aliases expose legacy colorN"
 grep -qx 'strip=ff0000' "$NEXT_THEME/alias-test.txt" || fail "theme template legacy colorN_strip works"

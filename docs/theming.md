@@ -132,6 +132,13 @@ percentage:
 {{ mix_rgb color0 color7 50 }}
 ```
 
+`mix` blends channel by channel in sRGB, so its midpoints come out darker and greyer than they look like they should: halfway between black and white is `#808080`, and a tint of an accent loses saturation on the way. `mix_oklch`, `mix_oklch_strip`, and `mix_oklch_rgb` take the same arguments but blend in OKLab, where equal steps look equal, so use them for derived shades and surface tints that should read as a fraction of the way between two colors:
+
+```text
+{{ mix_oklch background foreground 15% }}
+{{ mix_oklch_strip background accent 0.35 }}
+```
+
 ### Gradient helpers
 
 Some theme keys can be either a solid color or a Hyprland-style gradient:
