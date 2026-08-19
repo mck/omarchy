@@ -118,7 +118,7 @@ alias_theme_color() {
 }
 
 resolve_theme_mode() {
-  local bg_hex lum
+  local bg_hex
 
   [[ ${THEME_COLORS[mode]} ]] || THEME_COLORS[mode]="${THEME_COLORS[theme_type]}"
   [[ ${THEME_COLORS[mode]} ]] && return
@@ -127,8 +127,23 @@ resolve_theme_mode() {
     THEME_COLORS[mode]="light"
   elif [[ ${THEME_COLORS[background]} =~ ^#[0-9A-Fa-f]{6}$ ]]; then
     bg_hex="${THEME_COLORS[background]#\#}"
-    lum=$(( $(printf "%d" "0x${bg_hex:0:2}") + $(printf "%d" "0x${bg_hex:2:2}") + $(printf "%d" "0x${bg_hex:4:2}") ))
-    (( lum > 382 )) && THEME_COLORS[mode]="light" || THEME_COLORS[mode]="dark"
+    # WCAG relative luminance: linearize channels, weight 0.2126/0.7152/0.0722.
+    # Threshold 0.36 keeps mid-gray backgrounds dark, unlike the raw R+G+B sum.
+    THEME_COLORS[mode]=$(awk -v hex="$bg_hex" '
+      function hex_value(char) {
+        return index("0123456789abcdef", tolower(char)) - 1
+      }
+
+      function linear_channel(idx,  c) {
+        c = (hex_value(substr(hex, idx, 1)) * 16 + hex_value(substr(hex, idx + 1, 1))) / 255
+        return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ^ 2.4
+      }
+
+      BEGIN {
+        lum = 0.2126 * linear_channel(1) + 0.7152 * linear_channel(3) + 0.0722 * linear_channel(5)
+        printf "%s\n", (lum > 0.36 ? "light" : "dark")
+      }
+    ')
   else
     THEME_COLORS[mode]="dark"
   fi
